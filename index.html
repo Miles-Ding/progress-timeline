@@ -656,6 +656,10 @@ body[data-theme="dark"] .seg-days { background: var(--seg-chip-dark, var(--seg-c
 }
 .seg:hover .handle::after { opacity: .7; }
 
+/* 左边缘拖动把手（仅第一段：调整项目起始日） */
+.handle.handle-l { left: 0; right: auto; }
+.handle.handle-l::after { left: 3px; right: auto; }
+
 /* ---------- 尾部按钮 ---------- */
 .tail {
   position: absolute; top: 50%; transform: translateY(-50%);
@@ -762,6 +766,7 @@ body[data-theme="dark"] .toast { background: #E9ECF5; color: #14171F; }
     <b>怎么用：</b>
     点尾巴的 <kbd>＋</kbd> 新增一段 ·
     拖段右边缘改天数，后面段自动顺移 ·
+    拖首段左边缘改项目起始日 ·
     点段内打字，<kbd>Enter</kbd> 确认 ·
     <b>鼠标移到项目最左侧点 <kbd>✓</kbd></b> 归档到「已完成」 ·
     按住左侧 <b>⠿</b> 上下拖动可排序 ·
@@ -864,9 +869,13 @@ function uid() { return 'x' + Math.random().toString(36).slice(2, 9); }
 function segSum(proj) {
   return proj.segments.reduce((a, s) => a + Math.max(1, s.days || 1), 0);
 }
+/** 项目从时间轴的第几天开始（0 = 起始日期；没存过默认 0） */
+function projectStart(proj) {
+  return Math.max(0, parseInt(proj.startDay, 10) || 0);
+}
 function computeTotalDays() {
   let max = 21;
-  for (const p of state.projects) max = Math.max(max, segSum(p) + 4);
+  for (const p of state.projects) max = Math.max(max, projectStart(p) + segSum(p) + 4);
 
   // 至少覆盖「今天之后再 14 天」，保证能往后翻
   const start = parseDate(state.startDate);
@@ -1033,6 +1042,7 @@ function load() {
       name: p.name || '未命名',
       colorIndex: Number.isInteger(p.colorIndex) ? p.colorIndex : i,
       done: p.done === true,
+      startDay: Math.max(0, parseInt(p.startDay, 10) || 0),
       segments: (Array.isArray(p.segments) ? p.segments : []).map(s => ({
         id: s.id || uid(),
         label: s.label || '',
@@ -1169,6 +1179,7 @@ function addProject() {
     name: `项目 ${state.projects.length + 1}`,
     colorIndex: state.projects.length % PALETTE.length,
     done: false,
+    startDay: Math.max(0, todayIndex()),   // 新项目默认从今天开始
     segments: [{ id: uid(), label: '', days: 1 }]
   };
   state.projects.push(proj);
@@ -1519,7 +1530,7 @@ function buildRow(proj) {
 
   /* 段 */
   const segEls = [];
-  let acc = 0;
+  let acc = projectStart(proj);
   const tIdx = todayIndex();
   proj.segments.forEach((seg, idx) => {
     const days = Math.max(1, seg.days);
@@ -1594,6 +1605,19 @@ function buildSeg(proj, seg, idx, startDay, segEls, track, status, color) {
     startDrag(e, proj, idx, track, segEls);
   });
 
+  // 第一段：左边缘也能拖，调整项目起始日
+  let handleL = null;
+  if (idx === 0) {
+    handleL = document.createElement('div');
+    handleL.className = 'handle handle-l';
+    handleL.title = '拖动调整项目起始日';
+    handleL.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      startLeftDrag(e, proj, track, segEls);
+    });
+  }
+
   const textWrap = document.createElement('span');
   textWrap.className = 'seg-text';
   textWrap.appendChild(labelSpan);
@@ -1602,6 +1626,7 @@ function buildSeg(proj, seg, idx, startDay, segEls, track, status, color) {
   el.appendChild(textWrap);
   el.appendChild(delBtn);
   el.appendChild(handle);
+  if (handleL) el.appendChild(handleL);
 
   // 文字现在只占自身宽度，点段内空白/天数徽章也能进入编辑
   el.addEventListener('mousedown', e => {
@@ -1652,11 +1677,43 @@ function startDrag(ev, proj, idx, track, segEls) {
   document.addEventListener('mouseup', onUp);
 }
 
+/* 拖左边缘：调整项目起始日（仅第一段可拖） */
+function startLeftDrag(ev, proj, track, segEls) {
+  const startX = ev.clientX;
+  const startOffset = projectStart(proj);
+  const startDays = Math.max(1, proj.segments[0].days);
+  segEls[0].el.classList.add('dragging');
+  document.body.style.cursor = 'col-resize';
+
+  function onMove(e) {
+    const delta = Math.round((e.clientX - startX) / state.dayW);
+    const maxOffset = startOffset + startDays - 1;      // 第一段至少留 1 天
+    const newOffset = Math.max(0, Math.min(maxOffset, startOffset + delta));
+    if (newOffset === projectStart(proj)) return;
+
+    proj.startDay = newOffset;
+    proj.segments[0].days = startDays - (newOffset - startOffset);
+    relayout(proj, track, segEls);
+  }
+
+  function onUp() {
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup', onUp);
+    document.body.style.cursor = '';
+    segEls[0].el.classList.remove('dragging');
+    save();
+    render();
+  }
+
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup', onUp);
+}
+
 /* 只重排、不重建 */
 function relayout(proj, track, segEls) {
   const color = projectColor(proj);
   const tIdx = todayIndex();
-  let acc = 0;
+  let acc = projectStart(proj);
 
   proj.segments.forEach((seg, i) => {
     const item = segEls[i];
@@ -1772,7 +1829,7 @@ function autoExtendLastSegments() {
 
     const lastIdx = p.segments.length - 1;
 
-    let before = 0;
+    let before = projectStart(p);        // 项目起始日之前的空档不算在段里
     for (let i = 0; i < lastIdx; i++) {
       before += Math.max(1, p.segments[i].days);
     }
@@ -1918,7 +1975,8 @@ document.getElementById('fileInput').addEventListener('change', e => {
       state.projects  = d.projects.map((p, i) => ({
         ...p,
         colorIndex: Number.isInteger(p.colorIndex) ? p.colorIndex : i,
-        done: p.done === true
+        done: p.done === true,
+        startDay: Math.max(0, parseInt(p.startDay, 10) || 0)
       }));
       syncControls(); applyTheme(); save(); render(); scrollToToday();
       toast('导入成功');
